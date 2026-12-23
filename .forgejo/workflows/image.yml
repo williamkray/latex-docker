@@ -1,0 +1,106 @@
+# Builds the container image on git.mssj.me's `docker-build` runner and pushes it to the Forgejo registry:
+#   git.mssj.me/wreck/latex-docker
+#     v* tags:  vX.Y.Z, vX.Y and latest (vX.Y/latest skipped for pre-releases like v1.2.3-rc1)
+#     master:   latest, edge and sha-<short>
+#     PRs:      build only, nothing pushed
+# Runner notes: jobs have no docker daemon or CLI. The build runs in a per-job rootless buildkitd service
+# (rootless image so `# syntax=` frontends work; --oci-worker-no-process-sandbox must be in cmd), driven by the standalone buildx
+# binary. Pushes use the owner's REGISTRY_TOKEN secret (PAT, write:package); the job token can't push.
+# Third-party actions and binaries are pinned (version in the comment).
+name: Image
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)build, e.g. v1.2.3 (empty: build the selected branch)"
+        required: false
+
+concurrency:
+  group: image-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: git.mssj.me/${{ github.repository }}
+  REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  CONTEXT: .
+  BUILDX_VERSION: v0.39.1
+  BUILDX_SHA256: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+
+jobs:
+  image:
+    runs-on: docker-build
+    services:
+      buildkitd:
+        image: moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
+        cmd: ["--addr", "tcp://0.0.0.0:1234", "--oci-worker-no-process-sandbox"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+      - name: Release tag and push decision
+        id: ref
+        run: |
+          tag=""
+          case "$REF" in refs/tags/*) tag="${REF#refs/tags/}" ;; esac
+          if [ -n "$tag" ] && ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release tag must look like v1.2.3 or v1.2.3-rc1, got $tag"; exit 1
+          fi
+          push=false
+          if [ "${{ github.event_name }}" != pull_request ] && { [ -n "$tag" ] || [ "$REF" = refs/heads/master ]; }; then push=true; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "push=$push" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ steps.ref.outputs.tag }},enable=${{ steps.ref.outputs.tag != '' }}
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ steps.ref.outputs.tag }},enable=${{ steps.ref.outputs.tag != '' && !contains(steps.ref.outputs.tag, '-') }}
+            type=raw,value=latest,enable=${{ (steps.ref.outputs.tag != '' && !contains(steps.ref.outputs.tag, '-')) || env.REF == 'refs/heads/master' }}
+            type=raw,value=edge,enable=${{ env.REF == 'refs/heads/master' }}
+            type=raw,value=sha-${{ steps.ref.outputs.short }},enable=${{ env.REF == 'refs/heads/master' }}
+            type=raw,value=pr-${{ github.event.pull_request.number }},enable=${{ github.event_name == 'pull_request' }}
+      - name: Set up buildx (remote buildkitd)
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /usr/local/bin/buildx "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/buildx-${BUILDX_VERSION}.linux-amd64"
+          echo "${BUILDX_SHA256}  /usr/local/bin/buildx" | sha256sum -c -
+          chmod +x /usr/local/bin/buildx
+          for i in $(seq 1 30); do timeout 2 bash -c '</dev/tcp/buildkitd/1234' 2>/dev/null && break; sleep 1; done
+          buildx create --name ci --driver remote tcp://buildkitd:1234 --use
+          buildx inspect --bootstrap
+      - name: Registry login
+        if: steps.ref.outputs.push == 'true'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          [ -n "$REGISTRY_TOKEN" ] || { echo "::error::REGISTRY_TOKEN secret missing"; exit 1; }
+          mkdir -p ~/.docker
+          printf '{"auths":{"git.mssj.me":{"auth":"%s"}}}' "$(printf '%s:%s' "${{ github.repository_owner }}" "$REGISTRY_TOKEN" | base64 -w0)" > ~/.docker/config.json
+      - name: Build${{ steps.ref.outputs.push == 'true' && ' and push' || '' }}
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          LABELS: ${{ steps.meta.outputs.labels }}
+          PUSH: ${{ steps.ref.outputs.push }}
+        run: |
+          args=()
+          while IFS= read -r t; do [ -n "$t" ] && args+=(-t "$t"); done <<< "$TAGS"
+          while IFS= read -r l; do [ -n "$l" ] && args+=(--label "$l"); done <<< "$LABELS"
+          if [ "$PUSH" = true ]; then
+            args+=(--push --provenance=mode=max --sbom=true --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max")
+          fi
+          # One retry: Forgejo can 500 when the image push and the cache export upload the same new layer
+          # at the same moment (duplicate-key race); the second attempt finds the blob already stored.
+          for attempt in 1 2; do
+            buildx build --progress=plain --platform linux/amd64 \
+              --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+              "${args[@]}" "$CONTEXT" && exit 0
+            echo "::warning::build/push attempt $attempt failed"; sleep 10
+          done
+          exit 1
